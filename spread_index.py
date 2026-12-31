@@ -131,7 +131,7 @@ def atomic_write(path, data, encoding="utf-8"):
             try:
                 os.replace(tmp, path)
                 return
-            except PermissionError:
+            except OSError:
                 time.sleep(1 + i)
         os.replace(tmp, path)
     finally:

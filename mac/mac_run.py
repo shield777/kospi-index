@@ -10,8 +10,10 @@
 원칙
   - 원드라이브의 경기지표_수집.py 는 고치지 않음. 실행할 때 메모리에서만 윈도우 경로를 맥 경로로 바꿈
   - 0_경기지표.xlsx 는 열지도 쓰지도 않음
+  - 수집하는 동안의 파일은 맥 안(수집작업 폴더)에 쓰고, 완성된 파일만 원드라이브로 옮김.
+    원드라이브 안에서 파일을 열어 둔 채 계속 쓰면 동기화와 부딪쳐 '시간 초과'로 멈추기 때문 (2026-12-31)
 """
-import ast, contextlib, importlib.util, json, os, re, socket, subprocess, sys, time, types, unicodedata
+import ast, contextlib, importlib.util, json, os, re, shutil, socket, subprocess, sys, time, types, unicodedata
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +21,7 @@ HOME = os.path.expanduser("~")
 CONFIG = os.path.join(HERE, "config.json")
 STAMP = os.path.join(HERE, "마지막성공.txt")
 LOG = os.path.join(HERE, "실행기록.txt")
+WORK = os.path.join(HERE, "수집작업")        # 수집기가 결과·기록을 쓰는 맥 안의 폴더
 RUN_HOUR = 19
 COLLECTOR = "경기지표_수집.py"
 APPLY_MODULE = "경기지표_반영"            # 0_경기지표.xlsx 에 써 넣는 윈도우 전용(엑셀 조작) 부품
@@ -121,6 +124,12 @@ class Adapt(ast.NodeTransformer):
                 return ast.copy_location(ast.Constant(v), n)
         return n
 
+    def visit_Assign(self, n):
+        self.generic_visit(n)
+        if any(isinstance(t, ast.Name) and t.id == "OUT_DIR" for t in n.targets):     # 결과 저장 폴더 → 맥 안의 작업 폴더
+            n.value = ast.copy_location(ast.Constant(WORK), n.value)
+        return n
+
     def visit_FunctionDef(self, n):
         self.generic_visit(n)
         # run_spread_index: 지수 계산은 이 실행기가 맥용 파일로 따로 부름 → 두 번 돌지 않게
@@ -185,13 +194,6 @@ def apply_module_for_mac():
                 yield False
                 return
             yield True
-
-    def cleanup_collected(out_dir, keep):
-        got = sorted((nfc(f), f) for f in os.listdir(out_dir) if re.fullmatch(FILE_HEAD + r"\d{8}\.xlsx", nfc(f)))
-        old = [f for _, f in got[:-keep]] if keep > 0 else []
-        for f in old:
-            os.remove(os.path.join(out_dir, f))
-        return [nfc(f) for f in old]
 
     m.run_lock, m.cleanup_collected = run_lock, cleanup_collected
     return m
@@ -294,14 +296,54 @@ def child(args, env=None, timeout=2400):
     return code, out
 
 
-def newest(data_dir):
-    got = [(nfc(f), os.path.getmtime(os.path.join(data_dir, f))) for f in os.listdir(data_dir)]
-    got = [(n, t) for n, t in got if n.startswith(FILE_HEAD) and n.endswith(FILE_TAIL)]
-    return max((t for _, t in got), default=0)
+def fresh_file(since):
+    """이번 수집으로 작업 폴더에 생긴 파일 (없으면 None)"""
+    got = [(os.path.getmtime(p), p) for p in (os.path.join(WORK, f) for f in os.listdir(WORK))
+           if re.fullmatch(FILE_HEAD + r"\d{8}\.xlsx", nfc(os.path.basename(p)))]
+    t, p = max(got, default=(0, None))
+    return p if t >= since - 5 else None
 
 
-def collector_log(data_dir, since):
-    p = os.path.join(data_dir, AUTO_LOG)
+def deliver(src, data_dir, waits=(5, 15, 30, 60)):
+    """완성된 파일을 원드라이브로. 임시 이름으로 다 쓴 뒤 한 번에 바꾸므로, 실패해도 원래 파일은 그대로 남음"""
+    name = nfc(os.path.basename(src))
+    dst = next((os.path.join(data_dir, f) for f in os.listdir(data_dir) if nfc(f) == name), os.path.join(data_dir, name))
+    tmp = os.path.join(data_dir, ".tmp_" + name)
+    for wait in (*waits, None):
+        try:
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+            return None
+        except OSError as e:                  # 동기화가 파일을 잡고 있으면 잠시 뒤 다시
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            if isinstance(e, PermissionError) and wait is None:
+                raise
+            if wait is None:
+                return f"수집은 됐지만 원드라이브에 저장하지 못했습니다 ({type(e).__name__}: {e.strerror})"
+            say(f"    원드라이브 저장 실패({e.strerror}) → {wait}초 뒤 다시 시도")
+            time.sleep(wait)
+
+
+def keep_count(path):
+    """수집기 설정 KEEP_COLLECTED (원드라이브에 남길 수집 파일 개수)"""
+    for n in parse_collector(path).body:
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, int) \
+                and any(isinstance(t, ast.Name) and t.id == "KEEP_COLLECTED" for t in n.targets):
+            return n.value.value
+    return 14
+
+
+def cleanup_collected(folder, keep):
+    got = sorted((nfc(f), f) for f in os.listdir(folder) if re.fullmatch(FILE_HEAD + r"\d{8}\.xlsx", nfc(f)))
+    old = [f for _, f in got[:-keep]] if keep > 0 else []
+    for f in old:
+        os.remove(os.path.join(folder, f))
+    return [nfc(f) for f in old]
+
+
+def collector_log(since):
+    p = os.path.join(WORK, AUTO_LOG)
     try:
         return open(p, encoding="utf-8", errors="replace").read() if os.path.getmtime(p) >= since - 5 else ""
     except OSError:
@@ -323,20 +365,29 @@ def job():
     if not coll:
         problem = f"원드라이브에서 {COLLECTOR} 를 찾지 못했습니다"
     else:
+        os.makedirs(WORK, exist_ok=True)
         t0 = time.time()
         say(f"수집 시작: {coll}")
         code, _ = child([sys.executable, os.path.abspath(__file__), "--collector", coll, data])
         if code != 0:
             problem = f"수집 실패 (코드 {code})"
-        text = collector_log(data, t0)
+        text, made = collector_log(t0), fresh_file(t0)
         failed = [x.strip()[1:].strip() for x in text.splitlines() if x.strip().startswith("✘")]
-        if text and (failed or newest(data) < t0 - 60):
+        if text and (problem or failed or not made):
             for line in text.strip().splitlines()[-60:]:
                 say("    " + line)
-        key = [k for k in KEY_ITEMS if any(f.startswith(k) for f in failed)]
-        if not problem and newest(data) < t0 - 60:
+        key = [k for k in KEY_ITEMS if any(re.match(re.escape(k) + r"\s*(\(|\d+개)", f) for f in failed)]    # "코스피 PER/PBR" 는 "코스피" 가 아님
+        if not problem and not made:
             problem = "수집이 중간에 멈춰 새 파일이 생기지 않았습니다"
-        elif not problem and key:
+        if not problem:
+            problem = deliver(made, data)
+            if not problem:
+                try:
+                    os.remove(made)           # 원드라이브에 넣었으니 맥 안의 사본은 치움
+                    cleanup_collected(data, keep_count(coll))
+                except OSError as e:
+                    say(f"    오래된 수집 파일 정리는 다음에 다시 ({e.strerror})")
+        if not problem and key:
             problem = "핵심 항목을 받지 못했습니다: " + ", ".join(key)
         say("수집: " + (problem or "성공" + (f" (받지 못한 항목 {len(failed)}개는 이전 값 사용)" if failed else "")))
     # 수집이 실패해도 폴더에 이미 있는 파일로 지수는 계산 (이전에 못 올린 숫자가 있으면 올라감)
