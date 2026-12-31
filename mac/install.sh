@@ -16,6 +16,7 @@ die()  { printf '\n\033[31m멈춤: %s\033[0m\n' "$1"; exit 1; }
 [ "$(uname -s)" = "Darwin" ] || die "이 설치는 맥 전용입니다"
 mkdir -p "$APP" "$BIN" "$HOME/Library/LaunchAgents"
 
+echo "설치 프로그램 버전 3 (2026-12-31)"
 step 1/6 "git 확인"
 if ! xcode-select -p >/dev/null 2>&1; then
   xcode-select --install >/dev/null 2>&1
@@ -86,17 +87,8 @@ GIT_TERMINAL_PROMPT=0 git -C "$REPO" push -q --dry-run origin HEAD:main 2>"$APP/
 rm -f "$APP/.push"; echo "올리기 권한 확인됨"
 
 step 6/6 "매일 19:00 자동 실행 등록"
-LA="$HOME/Library/LaunchAgents"
-if [ ! -w "$LA" ] || { [ -e "$PLIST" ] && [ ! -w "$PLIST" ]; }; then
-  # 다른 프로그램이 관리자 권한으로 만들어 두면 본인 폴더인데도 쓸 수 없음 → 이 폴더(와 우리 파일)의 주인만 본인으로 바꿈
-  echo "자동 실행 등록 폴더에 쓰기 권한이 없어 고칩니다. 맥 암호를 입력하세요(입력해도 화면에 보이지 않습니다)."
-  ls -ld "$LA"
-  sudo chown "$(id -un)" "$LA" && sudo chmod u+rwx "$LA"
-  [ -e "$PLIST" ] && sudo chown "$(id -un)" "$PLIST"
-  [ -w "$LA" ] || { ls -lde "$LA"; ls -ldO "$LA"; die "폴더 권한을 고치지 못했습니다. 이 화면을 캡처해서 클로드에게 보내 주세요"; }
-  echo "권한을 고쳤습니다"
-fi
-cat > "$PLIST" <<PL
+LA="$HOME/Library/LaunchAgents"; NEW="$APP/자동실행설정.plist"
+cat > "$NEW" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -118,7 +110,22 @@ cat > "$PLIST" <<PL
   <key>StandardErrorPath</key><string>$APP/오류.txt</string>
 </dict></plist>
 PL
-plutil -lint "$PLIST" >/dev/null || die "자동 실행 설정 파일이 잘못되었습니다"
+plutil -lint "$NEW" >/dev/null || die "자동 실행 설정 파일이 잘못되었습니다"
+if ! cp "$NEW" "$PLIST" 2>/dev/null; then
+  # 다른 프로그램이 관리자 권한으로 만들어 두면 본인 폴더인데도 쓸 수 없음 → 이 폴더만(안쪽 파일은 그대로) 본인 것으로 바꿈
+  echo "자동 실행 등록 폴더에 쓰기 권한이 없어 고칩니다. 맥 암호를 입력하세요(입력해도 화면에 보이지 않습니다)."
+  ls -ldeO "$LA"
+  sudo chflags nouchg "$LA"; sudo chown "$(id -un)" "$LA"; sudo chmod u+rwx "$LA"
+  if ! cp "$NEW" "$PLIST" 2>/dev/null; then
+    echo "폴더 권한이 그대로라 관리자 권한으로 직접 등록합니다"
+    sudo cp "$NEW" "$PLIST" && sudo chown "$(id -un)" "$PLIST" && sudo chmod 644 "$PLIST"
+  fi
+fi
+if ! cmp -s "$NEW" "$PLIST"; then
+  echo "── 원인 확인용 ──"; id -un; ls -ldeO "$HOME/Library" "$LA"; ls -leO "$LA"
+  die "자동 실행 설정을 등록 폴더에 넣지 못했습니다. 이 화면을 캡처해서 클로드에게 보내 주세요"
+fi
+echo "자동 실행 설정을 등록 폴더에 넣었습니다"
 for c in 지금실행:--now 점검:--check; do
   printf '#!/bin/bash\n"%s" "%s" %s\necho; echo "창을 닫아도 됩니다."\n' "$PY" "$APP/mac_run.py" "${c#*:}" > "$APP/${c%%:*}.command"
   chmod +x "$APP/${c%%:*}.command"
