@@ -16,7 +16,7 @@ die()  { printf '\n\033[31m멈춤: %s\033[0m\n' "$1"; exit 1; }
 [ "$(uname -s)" = "Darwin" ] || die "이 설치는 맥 전용입니다"
 mkdir -p "$APP" "$BIN" "$HOME/Library/LaunchAgents"
 
-echo "설치 프로그램 버전 3 (2026-12-31)"
+echo "설치 프로그램 버전 4 (2026-12-31)"
 step 1/6 "git 확인"
 if ! xcode-select -p >/dev/null 2>&1; then
   xcode-select --install >/dev/null 2>&1

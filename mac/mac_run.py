@@ -11,7 +11,7 @@
   - 원드라이브의 경기지표_수집.py 는 고치지 않음. 실행할 때 메모리에서만 윈도우 경로를 맥 경로로 바꿈
   - 0_경기지표.xlsx 는 열지도 쓰지도 않음
 """
-import ast, importlib.util, json, os, re, socket, subprocess, sys, time, unicodedata
+import ast, contextlib, importlib.util, json, os, re, socket, subprocess, sys, time, types, unicodedata
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,8 +21,11 @@ STAMP = os.path.join(HERE, "마지막성공.txt")
 LOG = os.path.join(HERE, "실행기록.txt")
 RUN_HOUR = 19
 COLLECTOR = "경기지표_수집.py"
+APPLY_MODULE = "경기지표_반영"            # 0_경기지표.xlsx 에 써 넣는 윈도우 전용(엑셀 조작) 부품
+AUTO_LOG = "자동실행_로그.txt"            # 수집기가 --auto 일 때 데이터 폴더에 남기는 기록
+KEY_ITEMS = ("코스피", "국채3년", "국채10년", "투자자별 순매수")     # 이게 빠지면 예측지수를 새로 계산할 수 없음
 FILE_HEAD, FILE_TAIL = "경기지표_자동수집_", ".xlsx"
-WIN_ONLY = {"msvcrt", "winreg", "_winapi", "winsound", "win32com", "win32api", "win32gui", "win32con", "win32event",
+WIN_ONLY = {"winreg", "_winapi", "winsound", "win32com", "win32api", "win32gui", "win32con", "win32event",
             "pythoncom", "pywintypes", "comtypes"}
 PIP_NAME = {"bs4": "beautifulsoup4", "yaml": "pyyaml", "PIL": "pillow", "dateutil": "python-dateutil", "sklearn": "scikit-learn",
             "FinanceDataReader": "finance-datareader", "dotenv": "python-dotenv", "fitz": "pymupdf", "cv2": "opencv-python",
@@ -120,7 +123,9 @@ class Adapt(ast.NodeTransformer):
 
     def visit_FunctionDef(self, n):
         self.generic_visit(n)
-        if n.name == "run_spread_index":       # 지수 계산은 이 실행기가 맥용 파일로 따로 부름 → 두 번 돌지 않게
+        # run_spread_index: 지수 계산은 이 실행기가 맥용 파일로 따로 부름 → 두 번 돌지 않게
+        # due_reason: 오늘 몫을 했는지는 이 실행기가 판단 → 실패 뒤 1시간 안에 다시 시도해도 건너뛰지 않게
+        if n.name in ("run_spread_index", "due_reason"):
             n.body = [ast.copy_location(ast.Return(ast.copy_location(ast.Constant(None), n)), n)]
         return n
 
@@ -136,9 +141,71 @@ def parse_collector(path):
     return ast.parse(open(path, encoding="utf-8-sig").read(), filename=path)
 
 
+def applies_to_base(tree):
+    """수집기 설정 APPLY_TO_BASE (0_경기지표.xlsx 자동 반영) 가 켜져 있는가"""
+    return any(isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is True
+               and any(isinstance(t, ast.Name) and t.id == "APPLY_TO_BASE" for t in n.targets) for n in tree.body)
+
+
+def msvcrt_for_mac():
+    """윈도우의 파일 잠금(msvcrt.locking)을 맥의 같은 기능으로. 프로그램이 끝나면 잠금이 풀리는 것도 같음"""
+    import fcntl
+    m = types.ModuleType("msvcrt")
+    m.LK_UNLCK, m.LK_LOCK, m.LK_NBLCK, m.LK_RLCK, m.LK_NBRLCK = 0, 1, 2, 3, 4
+
+    def locking(fd, mode, nbytes):
+        if mode == m.LK_UNLCK:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        for k in range(1 if mode in (m.LK_NBLCK, m.LK_NBRLCK) else 10):       # 윈도우처럼: 기다리는 잠금은 1초 간격 10번
+            if k:
+                time.sleep(1)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as e:
+                err = e
+        raise err
+
+    m.locking = locking
+    return m
+
+
+def apply_module_for_mac():
+    """경기지표_반영.py 대신: 자동 반영이 꺼져 있을 때 수집기가 쓰는 두 기능(중복 실행 방지, 오래된 수집 파일 정리)만"""
+    import fcntl
+    m = types.ModuleType(APPLY_MODULE)
+
+    @contextlib.contextmanager
+    def run_lock(out_dir):
+        with open(os.path.join(HERE, "수집중.lock"), "a+") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield False
+                return
+            yield True
+
+    def cleanup_collected(out_dir, keep):
+        got = sorted((nfc(f), f) for f in os.listdir(out_dir) if re.fullmatch(FILE_HEAD + r"\d{8}\.xlsx", nfc(f)))
+        old = [f for _, f in got[:-keep]] if keep > 0 else []
+        for f in old:
+            os.remove(os.path.join(out_dir, f))
+        return [nfc(f) for f in old]
+
+    m.run_lock, m.cleanup_collected = run_lock, cleanup_collected
+    return m
+
+
 def run_collector_here(path, data_dir):
-    """(하위 프로세스) 수집기를 경로만 바꿔서 그대로 실행"""
+    """(하위 프로세스) 수집기를 경로와 윈도우 전용 부품만 바꿔서 그대로 실행"""
     root = root_of(path)
+    tree = parse_collector(path)
+    os.environ.setdefault("LOCALAPPDATA", os.path.join(HOME, "Library", "Application Support"))
+    if os.name != "nt":
+        sys.modules["msvcrt"] = msvcrt_for_mac()
+        if not applies_to_base(tree):
+            sys.modules[APPLY_MODULE] = apply_module_for_mac()
     os.environ.setdefault("OneDrive", root)
     os.environ.setdefault("USERPROFILE", HOME)
     try:
@@ -149,17 +216,21 @@ def run_collector_here(path, data_dir):
     folder = os.path.dirname(path)
     os.chdir(folder)
     sys.path[0] = folder
-    sys.argv = [path]
+    sys.argv = [path, "--auto"]               # 자동 모드: 0_경기지표.xlsx 를 열지 않음
     sys.dont_write_bytecode = True
-    code = compile(ast.fix_missing_locations(Adapt(data_dir, root).visit(parse_collector(path))), path, "exec")
-    main = sys.modules["__main__"]
-    main.__dict__.update(__file__=path, __name__="__main__")
+    code = compile(ast.fix_missing_locations(Adapt(data_dir, root).visit(tree)), path, "exec")
+    main = types.ModuleType("__main__")       # 새 공간에서 실행 → 수집기가 만든 이름이 이 실행기의 이름을 덮어쓰지 않게
+    main.__file__ = path
+    keep, sys.modules["__main__"] = sys.modules["__main__"], main
     exec(code, main.__dict__)
 
 
 def inspect_collector(path):
     """수집기가 쓰는 부품 / 윈도우 전용 코드 / 환경변수"""
     tree, mods, win, envs = parse_collector(path), set(), [], set()
+    # if os.name == "nt": 안쪽은 맥에서 실행되지 않으므로 경고하지 않음
+    nt = {x.lineno for n in ast.walk(tree) if isinstance(n, ast.If) and ast.unparse(n.test) == "os.name == 'nt'"
+          for b in n.body for x in ast.walk(b) if hasattr(x, "lineno")}
     for n in ast.walk(tree):
         names = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module] if isinstance(n, ast.ImportFrom) and n.module and not n.level else []
         for x in names:
@@ -168,7 +239,7 @@ def inspect_collector(path):
                 win.append(f"{n.lineno}번째 줄: {top}")
             else:
                 mods.add(top)
-        if isinstance(n, ast.Attribute) and n.attr in ("windll", "startfile", "WinDLL", "STARTUPINFO"):
+        if isinstance(n, ast.Attribute) and n.lineno not in nt and n.attr in ("windll", "startfile", "WinDLL", "STARTUPINFO"):
             win.append(f"{n.lineno}번째 줄: {n.attr}")
         key = None
         if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "environ":
@@ -179,9 +250,9 @@ def inspect_collector(path):
         if isinstance(key, ast.Constant) and isinstance(key.value, str):
             envs.add(key.value)
     folder = os.path.dirname(path)
-    third = sorted(m for m in mods if m not in sys.stdlib_module_names and not os.path.exists(os.path.join(folder, m + ".py"))
+    third = sorted(m for m in mods if m not in sys.stdlib_module_names and m not in ("msvcrt", APPLY_MODULE) and not os.path.exists(os.path.join(folder, m + ".py"))
                    and not os.path.isdir(os.path.join(folder, m)))
-    known = {"OneDrive", "USERPROFILE", "PATH", "HOME", "SPREAD_DATA_DIR", "SPREAD_REPO_DIR"}
+    known = {"OneDrive", "USERPROFILE", "PATH", "HOME", "SPREAD_DATA_DIR", "SPREAD_REPO_DIR", "LOCALAPPDATA", "KRX_ID", "KRX_PW"}
     return third, win, sorted(e for e in envs - known if e not in os.environ)
 
 
@@ -229,6 +300,14 @@ def newest(data_dir):
     return max((t for _, t in got), default=0)
 
 
+def collector_log(data_dir, since):
+    p = os.path.join(data_dir, AUTO_LOG)
+    try:
+        return open(p, encoding="utf-8", errors="replace").read() if os.path.getmtime(p) >= since - 5 else ""
+    except OSError:
+        return ""
+
+
 def job():
     if sys.platform == "darwin":
         subprocess.Popen(["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
@@ -249,9 +328,17 @@ def job():
         code, _ = child([sys.executable, os.path.abspath(__file__), "--collector", coll, data])
         if code != 0:
             problem = f"수집 실패 (코드 {code})"
-        elif newest(data) < t0 - 60:
-            problem = "수집은 끝났지만 데이터 폴더에 새 파일이 생기지 않았습니다"
-        say("수집: " + (problem or "성공"))
+        text = collector_log(data, t0)
+        failed = [x.strip()[1:].strip() for x in text.splitlines() if x.strip().startswith("✘")]
+        if text and (failed or newest(data) < t0 - 60):
+            for line in text.strip().splitlines()[-60:]:
+                say("    " + line)
+        key = [k for k in KEY_ITEMS if any(f.startswith(k) for f in failed)]
+        if not problem and newest(data) < t0 - 60:
+            problem = "수집이 중간에 멈춰 새 파일이 생기지 않았습니다"
+        elif not problem and key:
+            problem = "핵심 항목을 받지 못했습니다: " + ", ".join(key)
+        say("수집: " + (problem or "성공" + (f" (받지 못한 항목 {len(failed)}개는 이전 값 사용)" if failed else "")))
     # 수집이 실패해도 폴더에 이미 있는 파일로 지수는 계산 (이전에 못 올린 숫자가 있으면 올라감)
     say("지수 계산 시작")
     code, out = child([sys.executable, os.path.join(HERE, "spread_index.py")], {"SPREAD_DATA_DIR": data}, 900)
@@ -299,10 +386,16 @@ def check():
             return 1
         miss = [m for m in third if importlib.util.find_spec(m) is None]
         print("필요한 부품    :", ", ".join(third) or "없음", "→ 모두 설치됨" if not miss else f"→ ⚠ 없는 것: {', '.join(miss)}")
+        if applies_to_base(parse_collector(c["collector"])):
+            print("⚠ APPLY_TO_BASE 가 켜져 있음: 0_경기지표.xlsx 자동 반영은 윈도우 엑셀 전용이라 맥에서는 되지 않습니다")
         if win:
             print("⚠ 윈도우 전용 코드(맥에서 멈출 수 있음):", " / ".join(win))
         if envs:
             print("⚠ 윈도우 환경변수에 있던 값(맥에 없을 수 있음):", ", ".join(envs))
+        for f, what in (("ecos_key.txt", "한국은행 인증키"), ("krx_login.txt", "KRX 로그인")):
+            if f in open(c["collector"], encoding="utf-8-sig").read():
+                have = os.path.exists(os.path.join(os.path.dirname(c["collector"]), f))
+                print(f"{what:<10}:", f"{f} 있음" if have else f"⚠ 수집 프로그램 폴더에 {f} 가 없음")
         ok = ok and not miss
     return 0 if ok else 1
 
