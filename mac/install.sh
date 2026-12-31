@@ -86,6 +86,16 @@ GIT_TERMINAL_PROMPT=0 git -C "$REPO" push -q --dry-run origin HEAD:main 2>"$APP/
 rm -f "$APP/.push"; echo "올리기 권한 확인됨"
 
 step 6/6 "매일 19:00 자동 실행 등록"
+LA="$HOME/Library/LaunchAgents"
+if [ ! -w "$LA" ] || { [ -e "$PLIST" ] && [ ! -w "$PLIST" ]; }; then
+  # 다른 프로그램이 관리자 권한으로 만들어 두면 본인 폴더인데도 쓸 수 없음 → 이 폴더(와 우리 파일)의 주인만 본인으로 바꿈
+  echo "자동 실행 등록 폴더에 쓰기 권한이 없어 고칩니다. 맥 암호를 입력하세요(입력해도 화면에 보이지 않습니다)."
+  ls -ld "$LA"
+  sudo chown "$(id -un)" "$LA" && sudo chmod u+rwx "$LA"
+  [ -e "$PLIST" ] && sudo chown "$(id -un)" "$PLIST"
+  [ -w "$LA" ] || { ls -lde "$LA"; ls -ldO "$LA"; die "폴더 권한을 고치지 못했습니다. 이 화면을 캡처해서 클로드에게 보내 주세요"; }
+  echo "권한을 고쳤습니다"
+fi
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
