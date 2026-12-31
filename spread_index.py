@@ -2,9 +2,9 @@
 """
 스프레드·기관 지수 자동 계산 → 휴대폰 웹페이지(GitHub Pages) 갱신
 
-평소: 실행.bat 의 자동 수집이 끝난 바로 다음 줄에서
-      python spread_index.py
-      를 부르면 끝. 따로 손댈 것 없음.
+윈도우와 맥에서 모두 동작.
+  맥    : ~/kospi-auto/mac_run.py 가 매일 19:00 에 수집 → 이 파일 순서로 실행 (mac/install.sh 로 설치)
+  윈도우: 경기지표_수집.py 가 수집을 마친 뒤 이 파일을 실행
 
 다른 모드
   python spread_index.py --check          수집 파일을 어떻게 읽었는지만 보여 줌 (아무것도 안 씀)
@@ -15,17 +15,23 @@
   - 수집 파일은 임시 폴더로 복사해서 읽기만 함
   - 오류가 나면 웹페이지·기준이력을 덮어쓰지 않고 로그만 남김
 """
-import os, sys, re, json, glob, shutil, tempfile, subprocess, traceback, math, time
+import os, sys, re, json, glob, shutil, tempfile, subprocess, traceback, math, time, unicodedata
 from datetime import datetime, date, timedelta
 
 # ────────────────────────────── 설정 (경로가 바뀌면 여기만 고치기) ──────────────────────────────
 # 원본 데이터 폴더: 아래 순서대로 찾아서 수집 파일이나 기준이력이 있는 첫 폴더를 씀
 #  (자동 실행 때는 경기지표_수집.py 가 OUT_DIR 을 직접 넘겨 주므로 이 목록은 손으로 실행할 때만 씀)
-DATA_DIR_CANDIDATES = [
-    r"C:\Users\Shiel\OneDrive\주식\경기데이터",
-    r"C:\Users\Shiel\OneDrive\주식\경기데이터\data",
-]
-REPO_DIR = r"C:\Users\Shiel\kospi-index"
+IS_MAC = sys.platform == "darwin"
+if os.name == "nt":
+    ONEDRIVE_ROOTS = [r"C:\Users\Shiel\OneDrive"]
+    REPO_DIR = r"C:\Users\Shiel\kospi-index"
+else:
+    # 맥의 원드라이브는 ~/Library/CloudStorage/OneDrive-개인 (또는 OneDrive-Personal) 에 있음
+    ONEDRIVE_ROOTS = (sorted(glob.glob(os.path.expanduser("~/Library/CloudStorage/OneDrive*")))
+                      + sorted(glob.glob(os.path.expanduser("~/OneDrive*"))))
+    REPO_DIR = os.path.expanduser("~/kospi-index")
+DATA_DIR_CANDIDATES = [os.path.join(r, *sub) for sub in (("주식", "경기데이터"), ("주식", "경기데이터", "data"))
+                       for r in ONEDRIVE_ROOTS]
 REPO_NAME = "kospi-index"
 # 화면(index.html)은 GitHub 저장소에서 직접 고침. PC는 숫자(data.json)만 올림
 # ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -51,6 +57,18 @@ except Exception:
 
 import numpy as np
 import pandas as pd
+
+
+def collect_files(data_dir):
+    """수집 파일 목록(이름순). 맥은 한글 파일 이름을 자모로 풀어서(NFD) 돌려줄 수 있어, 합친 형태로 바꿔 비교.
+    그냥 glob 으로 찾으면 파일이 있어도 '없음'으로 나올 수 있음"""
+    head, tail = COLLECT_GLOB.split("*")
+    out = []
+    for f in os.listdir(data_dir):
+        n = unicodedata.normalize("NFC", f)
+        if n.startswith(head) and n.endswith(tail):
+            out.append((n, os.path.join(data_dir, f)))
+    return [p for _, p in sorted(out)]
 
 
 class StopRun(Exception):
@@ -306,8 +324,7 @@ def read_collect_file(path, tmpdir):
 
 
 def load_collect(data_dir, check=False, need_from=None):
-    files = sorted(glob.glob(os.path.join(data_dir, COLLECT_GLOB)))
-    files = [f for f in files if not os.path.basename(f).startswith("~$")]
+    files = collect_files(data_dir)
     if not files:
         raise StopRun(f"수집 파일({COLLECT_GLOB})이 data 폴더에 없습니다")
     tmpdir = tempfile.mkdtemp(prefix="spread_idx_")
@@ -372,7 +389,7 @@ def load_collect(data_dir, check=False, need_from=None):
 
 def clean_collect(df):
     # 주말 행 제거
-    wk = df.index.dayofweek >= 5
+    wk = df.index.day_of_week >= 5
     if wk.any():
         say(f"주말 행 {int(wk.sum())}개 제외")
         df = df[~wk]
@@ -720,7 +737,7 @@ def _daily_frame(path):
 def export_daily_table(data_dir, years=2):
     """최근 2년 일별 표 (일단위·추가_일단위 시트 전체 열). 그날 수집 실패로 빠진 열은 이전 파일에서"""
     try:
-        files = sorted(f for f in glob.glob(os.path.join(data_dir, COLLECT_GLOB)) if not os.path.basename(f).startswith("~$"))
+        files = collect_files(data_dir)
         base = None
         for k, f in enumerate(reversed(files[-3:])):
             df = _daily_frame(f)
@@ -752,7 +769,7 @@ def export_monthly_table(data_dir):
     """최신 수집 파일의 모든 지표를 월 단위 표로 (나중에 화면에 차트를 더할 때 PC를 안 고쳐도 되게).
     일단위 시트 = 월말 값(기관·개인·외국인은 월 합계), 월단위 시트 = 그대로. 실패해도 지수에는 영향 없음"""
     try:
-        files = sorted(f for f in glob.glob(os.path.join(data_dir, COLLECT_GLOB)) if not os.path.basename(f).startswith("~$"))
+        files = collect_files(data_dir)
         if not files:
             return None
         cols = {}
@@ -872,7 +889,7 @@ def publish(repo, payload, today, interactive=False):
     이 저장소 폴더는 GitHub 내용을 그대로 따라가는 '출력 전용' 폴더라 PC 쪽 변경은 덮어씀.
     실패하면 다음 실행 때 처음부터 다시 함"""
     if not os.path.isdir(os.path.join(repo, ".git")):
-        return "건너뜀(저장소 미설정 — 지수_처음설정.bat 을 한 번 실행하세요)"
+        return "건너뜀(저장소 미설정 — 처음 설정을 한 번 실행하세요: 맥은 설치 명령, 윈도우는 지수_처음설정.bat)"
     last = lambda o: (o.splitlines()[-1][:200] if o else "")
     new = payload.encode("utf-8")
     for attempt in (1, 2):
@@ -921,7 +938,8 @@ def setup_repo(user, REPO_DIR):
     try:
         subprocess.run(["git", "--version"], capture_output=True, check=True)
     except Exception:
-        raise StopRun("Git이 설치되어 있지 않습니다. https://git-scm.com/download/win 에서 설치 후 다시 실행하세요")
+        raise StopRun("Git이 설치되어 있지 않습니다. " + ("터미널에서 xcode-select --install 을 실행해 설치하세요" if IS_MAC
+                      else "https://git-scm.com/download/win 에서 설치 후 다시 실행하세요"))
     os.makedirs(REPO_DIR, exist_ok=True)
     if "onedrive" in REPO_DIR.lower():
         raise StopRun("저장소 폴더를 OneDrive 밖에 두어야 합니다")
@@ -983,15 +1001,21 @@ def run(data_dir, repo_dir, today, check=False, interactive=False):
 
 
 def find_data_dir():
-    cands = DATA_DIR_CANDIDATES + [os.path.join(HERE, "data"), r"C:\Users\Shiel\OneDrive\주식\0.경기지표\data"]
+    cands = DATA_DIR_CANDIDATES + [os.path.join(HERE, "data")] + [os.path.join(r, "주식", "0.경기지표", "data") for r in ONEDRIVE_ROOTS]
     for d in cands:
-        if os.path.isdir(d) and (glob.glob(os.path.join(d, COLLECT_GLOB)) or os.path.exists(os.path.join(d, BASE_CSV))):
+        if os.path.isdir(d) and (collect_files(d) or os.path.exists(os.path.join(d, BASE_CSV))):
             return d
     return cands[0]
 
 
 def keep_awake():
-    """최대 절전에서 깨어나 실행될 때, 끝날 때까지 다시 잠들지 않게 Windows에 요청 (프로그램이 끝나면 자동 해제)"""
+    """잠자기에서 깨어나 실행될 때, 끝날 때까지 다시 잠들지 않게 요청 (프로그램이 끝나면 자동 해제)"""
+    if IS_MAC:
+        try:
+            subprocess.Popen(["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
     if os.name == "nt":
         try:
             import ctypes
