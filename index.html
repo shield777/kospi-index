@@ -524,6 +524,9 @@ function draw(st,en){
   const B=idx.map(i=>D.c3?D.c3[i]:null), hasB=B.some(x=>x!=null);
   const flag=idx.map(i=>{const k=judge(i).k;return D.c1[i]>=105?1:(k==='alarm'||k==='weak'?-1:0)});
   const span=idx.length, full=span>84, mid=span>36;
+  // 예측지수 칸의 세로 범위: 보이는 기간의 값에 맞춤. 판정 구간(95·100·105)은 늘 보이게 해서 작은 움직임이 과장되지 않게 함
+  const seen=[...A,...B].filter(x=>x!=null), ylo=Math.min(95,Math.floor(Math.min(...seen)-1)), yhi=Math.max(106,Math.ceil(Math.max(...seen)+1));
+  const yt=[...Array(61).keys()].map(i=>i*5).filter(v=>v>=ylo&&v<=yhi);     // 눈금은 5 단위 (판정 구간 95·100·105 포함)
   const F=css('--f');
   const C={k:css('--kospi'),a:css('--blue'),grid:css('--grid'),axis:css('--axis'),m:css('--muted'),ink:css('--ink'),ink2:css('--ink2'),
            bw:css('--blue-wash'),rw:css('--red-wash'),surf:css('--surface'),b:css('--c3')};
@@ -536,7 +539,7 @@ function draw(st,en){
       flag.forEach((f,i)=>{if(!f)return;ctx.fillStyle=f>0?C.bw:C.rw;const x0=Math.max(ar.left,x.getPixelForValue(i)-w/2),x1=Math.min(ar.right,x.getPixelForValue(i)+w/2);ctx.fillRect(x0,y.top,x1-x0,y.bottom-y.top);});
       // 조합 1 칸: 구간을 가로 띠로
       const band=(a,b,col)=>{const t=y2.getPixelForValue(b),bt=y2.getPixelForValue(a);ctx.fillStyle=col;ctx.fillRect(ar.left,t,ar.right-ar.left,bt-t);};
-      band(105,120,C.bw); band(95,100,C.rw);
+      band(105,yhi,C.bw); band(95,100,C.rw);
       const p=Math.round(y2.getPixelForValue(100))+.5;
       ctx.strokeStyle=C.axis;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(ar.left,p);ctx.lineTo(ar.right,p);ctx.stroke();
       // 칸 이름
@@ -582,8 +585,8 @@ function draw(st,en){
             labelPointStyle:()=>({pointStyle:'circle',rotation:0})}}},
       scales:{
         x:{grid:{display:false},border:{color:C.axis},ticks:{autoSkip:false,maxRotation:0,callback:xt,padding:6}},
-        y2:{stack:'v',stackWeight:1,offset:true,position:'left',min:80,max:120,border:{display:false},grid:{color:C.grid,drawTicks:false},
-          afterBuildTicks:a=>{a.ticks=[80,95,100,105,120].map(v=>({value:v}))},ticks:{padding:8,color:C.m}},
+        y2:{stack:'v',stackWeight:1,offset:true,position:'left',min:ylo,max:yhi,border:{display:false},grid:{color:C.grid,drawTicks:false},
+          afterBuildTicks:a=>{a.ticks=yt.map(v=>({value:v}))},ticks:{autoSkip:false,padding:8,color:C.m}},
         y:{stack:'v',stackWeight:1,offset:true,position:'left',type:full?'logarithmic':'linear',border:{display:false},grid:{color:C.grid,drawTicks:false},
           ticks:{padding:8,maxTicksLimit:5,callback:v=>full?([1000,2000,3000,4000,6000,8000,10000,20000,30000].includes(v)?v.toLocaleString():''):v.toLocaleString()}}}},
     plugins:[deco]});
